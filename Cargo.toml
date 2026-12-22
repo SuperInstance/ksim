@@ -1,0 +1,16 @@
+[package]
+name = "ksim"
+version = "0.1.0"
+edition = "2021"
+description = "1D Kuramoto-Sivashinsky spectral simulator with dealiased ETDRK4, quench protocol, and branch-restore snapshotting. Production port of the relam research simulator."
+license = "MIT"
+repository = "https://github.com/SuperInstance/ksim"
+keywords = ["kuramoto-sivashinsky", "turbulence", "spectral-methods", "etdrk4", "dynamical-systems"]
+categories = ["science", "simulation"]
+
+[dependencies]
+num-complex = "0.4"
+thiserror = "1"
+
+[dev-dependencies]
+serde_json = "1"
