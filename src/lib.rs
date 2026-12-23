@@ -33,6 +33,25 @@
 //! chaotic trajectory amplifies it. Use [`KsSim::from_spectrum`] to inject
 //! a reference state and [`tests::reference_energy`]-style comparisons for
 //! short-horizon (t ≲ 20) verification, where agreement holds to ~1e-9.
+//!
+//! # Example
+//!
+//! ```
+//! use ksim::KsSim;
+//!
+//! // Small ordered-regime sim (L = 4π is below the chaotic threshold).
+//! let mut sim = KsSim::new(4.0 * std::f64::consts::PI, 32, 0.1, 1.0, 7)?;
+//! sim.advance(200);                    // t = 20
+//! let e = sim.energy();
+//! assert!(e.is_finite() && e > 0.0);
+//!
+//! // Snapshot / quench / restore cycle.
+//! let snap = sim.snapshot();
+//! sim.set_nu(50.0);                    // quench
+//! sim.advance(100);
+//! sim.restore(&snap);                  // bitwise back to the branch point
+//! # Ok::<(), ksim::KsError>(())
+//! ```
 
 use num_complex::Complex64;
 use thiserror::Error;
@@ -80,8 +99,6 @@ pub struct KsSim {
     f2: Vec<f64>,
     f3: Vec<f64>,
     v: Vec<Complex64>,
-    /// xorshift128+ PRNG state for `new()` initialization.
-    rng: RngState,
 }
 
 #[derive(Clone, Copy)]
@@ -181,7 +198,6 @@ impl KsSim {
             f2: vec![0.0; n],
             f3: vec![0.0; n],
             v: vec![Complex64::new(0.0, 0.0); n],
-            rng: RngState(0, 0),
         };
         sim.cache_coeffs();
         sim

@@ -7,6 +7,8 @@ license = "MIT"
 repository = "https://github.com/SuperInstance/ksim"
 keywords = ["kuramoto-sivashinsky", "turbulence", "spectral-methods", "etdrk4", "dynamical-systems"]
 categories = ["science", "simulation"]
+documentation = "https://docs.rs/ksim"
+readme = "README.md"
 
 [dependencies]
 num-complex = "0.4"
