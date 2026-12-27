@@ -141,9 +141,8 @@ impl KsSim {
         let mut sim = Self::allocate(l, n, h, nu)?;
         let mut rng = RngState(seed ^ 0x9E37_79B9_7F4A_7C15, seed | 1);
         let mean: f64 = (0..n).map(|_| rng.normal()).sum::<f64>() / n as f64;
-        for i in 0..n {
-            let u0 = 1e-3 * (rng.normal() - mean);
-            sim.v[i] = Complex64::new(u0, 0.0);
+        for v in &mut sim.v {
+            *v = Complex64::new(1e-3 * (rng.normal() - mean), 0.0);
         }
         Self::fft(&mut sim.v, false);
         sim.apply_keep();
