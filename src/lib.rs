@@ -145,7 +145,13 @@ impl KsSim {
 
     /// Inject a Fourier spectrum directly (reference-state mode). The
     /// spectrum is used as given; dealias masking is applied once.
-    pub fn from_spectrum(l: f64, n: usize, h: f64, nu: f64, spectrum: &[Complex64]) -> Result<Self, KsError> {
+    pub fn from_spectrum(
+        l: f64,
+        n: usize,
+        h: f64,
+        nu: f64,
+        spectrum: &[Complex64],
+    ) -> Result<Self, KsError> {
         Self::validate(l, n, h)?;
         if spectrum.len() != n {
             return Err(KsError::BadSpectrum(spectrum.len(), n));
@@ -173,12 +179,20 @@ impl KsSim {
         let mut k = vec![0.0f64; n];
         for (i, ki) in k.iter_mut().enumerate() {
             // numpy fftfreq: m / (N*d) cycles per unit; angular = 2π·that.
-            let m = if i <= n / 2 { i as f64 } else { i as f64 - n as f64 };
+            let m = if i <= n / 2 {
+                i as f64
+            } else {
+                i as f64 - n as f64
+            };
             *ki = 2.0 * std::f64::consts::PI * m / l;
         }
         let keep = (0..n)
             .map(|i| {
-                let m = if i <= n / 2 { i as f64 } else { n as f64 - i as f64 };
+                let m = if i <= n / 2 {
+                    i as f64
+                } else {
+                    n as f64 - i as f64
+                };
                 m <= n as f64 / 3.0
             })
             .collect::<Vec<_>>();
@@ -222,15 +236,15 @@ impl KsSim {
                 f1_acc += ((-Complex64::new(4.0, 0.0) - lr
                     + elr * (Complex64::new(4.0, 0.0) - Complex64::new(3.0, 0.0) * lr + lr2))
                     / (lr2 * lr))
-                .re;
-                f2_acc += ((Complex64::new(2.0, 0.0) + lr
-                    + elr * (-Complex64::new(2.0, 0.0) + lr))
-                    / (lr2 * lr))
-                .re;
+                    .re;
+                f2_acc +=
+                    ((Complex64::new(2.0, 0.0) + lr + elr * (-Complex64::new(2.0, 0.0) + lr))
+                        / (lr2 * lr))
+                        .re;
                 f3_acc += ((-Complex64::new(4.0, 0.0) - Complex64::new(3.0, 0.0) * lr - lr2
                     + elr * (Complex64::new(4.0, 0.0) - lr))
                     / (lr2 * lr))
-                .re;
+                    .re;
             }
             self.e[i] = hl.exp();
             self.e2[i] = (hl / 2.0).exp();
@@ -502,7 +516,10 @@ mod tests {
         sim.advance(1000); // t = 100
         let ratio = sim.energy() / e0;
         let theory = (growth * 100.0).exp();
-        assert!((ratio - theory).abs() / theory < 1e-9, "{ratio} vs {theory}");
+        assert!(
+            (ratio - theory).abs() / theory < 1e-9,
+            "{ratio} vs {theory}"
+        );
     }
 
     #[test]
@@ -524,7 +541,11 @@ mod tests {
         let e_branch = sim.energy();
         sim.restore(&snap2);
         sim.advance(200);
-        assert_eq!(sim.energy(), e_branch, "branch not reproducible after restore");
+        assert_eq!(
+            sim.energy(),
+            e_branch,
+            "branch not reproducible after restore"
+        );
     }
 
     #[test]
