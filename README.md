@@ -7,7 +7,7 @@ transition-channel experiments.
 
 ```toml
 [dependencies]
-ksim = "0.1"
+ksim = "0.2"
 ```
 
 ```rust
@@ -16,10 +16,10 @@ use ksim::KsSim;
 let mut sim = KsSim::new(16.0 * std::f64::consts::PI, 256, 0.1, 1.0, 7)?;
 sim.advance(3000);                    // turbulent equilibration, t = 300
 let snap = sim.snapshot();            // branch point
-sim.set_nu(78.0);                     // quench command
+sim.set_nu(78.0)?;                    // quench command
 sim.advance(4000);                    // dwell 400
 let collapsed = sim.energy() < 1e-3;
-sim.restore(&snap);                   // back to the branch point, bitwise
+sim.restore(&snap)?;                  // back to the branch point, bitwise
 ```
 
 ## What "hardened" means here
@@ -29,7 +29,7 @@ the fixes in as tested invariants:
 
 1. **Dealiasing is a property of the solution, not the nonlinearity.** The
    2/3 rule truncates the *solution spectrum* to `|m| <= N/3`. Masking only
-   the nonlinear term leaves `|m| in (N/3, N/2]` free to alias-fold into
+   the nonlinear term of an unmasked state leaves `|m| in (N/3, N/2]` free to alias-fold into
    the retained band and blows up at t≈350. Test: `dealias_mask_zeroes_outer_third`.
 2. **Hermitian projection every internal step.** Roundoff breaks the
    spectral symmetry `v[-m] = conj(v[m])`; the projection
@@ -45,8 +45,9 @@ the fixes in as tested invariants:
 
 Dealiased ETDRK4 with contour-integral scalar coefficients (Kassam &
 Trefethen 2005), ported line-for-line from the validated Python reference.
-The 2/3 solution mask is applied once per `advance(n)` call, matching
-reference semantics exactly (with `advance(1)` it is every step).
+The state and every nonlinear term are masked at every step, so splitting a
+run into several `advance` calls gives the same result. The reference masks
+once per call.
 
 ## Parity
 
@@ -63,8 +64,8 @@ implementation detail.
 
 ## Errors
 
-The public API returns `Result` everywhere; invalid geometry, resolution,
-or step sizes produce `KsError`, never panics.
+Invalid geometry, resolution, step size, viscosity, spectrum or snapshot
+gives a `KsError`. A run that blows up shows as a non-finite energy.
 
 ## Regime map (L, zero state stable below L = 2π)
 

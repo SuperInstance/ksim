@@ -4,9 +4,9 @@
 //! through three real bug fixes that this crate bakes in as invariants:
 //!
 //! 1. **Dealiasing is a property of the solution, not the nonlinearity.**
-//!    The 2/3 rule truncates the *solution spectrum* to `|m| <= N/3` (applied
-//!    once per [`KsSim::advance`] call). Masking only the nonlinear term — the
-//!    naive approach — leaves `|m| in (N/3, N/2]` free to alias-fold into the
+//!    The 2/3 rule truncates the *solution spectrum* to `|m| <= N/3`: the
+//!    state and every nonlinear term are masked at every step. Masking only
+//!    the nonlinear term of an unmasked state leaves `|m| in (N/3, N/2]` free to alias-fold into the
 //!    retained band and blows up at t≈350.
 //! 2. **Hermitian projection every internal step.** The imaginary component
 //!    of `v` is a free linear ghost (`|k|<1` band grows unsaturated since the
@@ -28,11 +28,11 @@
 //! # Parity scope
 //!
 //! This port is *statistically* faithful to the Python reference: same
-//! scheme, same coefficient formulas, same projection cadence. It is not
-//! *bitwise* faithful — FFT roundoff differs across implementations and the
-//! chaotic trajectory amplifies it. Use [`KsSim::from_spectrum`] to inject
-//! a reference state and [`tests::reference_energy`]-style comparisons for
-//! short-horizon (t ≲ 20) verification, where agreement holds to ~1e-9.
+//! scheme and coefficient formulas. It is not *bitwise* faithful — FFT
+//! roundoff differs across implementations and the chaotic trajectory
+//! amplifies it, and the reference masks less often. Use
+//! [`KsSim::from_spectrum`] to inject a reference state for short-horizon
+//! (t ≲ 20) comparisons.
 //!
 //! # Example
 //!
@@ -47,9 +47,9 @@
 //!
 //! // Snapshot / quench / restore cycle.
 //! let snap = sim.snapshot();
-//! sim.set_nu(50.0);                    // quench
+//! sim.set_nu(50.0)?;                   // quench
 //! sim.advance(100);
-//! sim.restore(&snap);                  // bitwise back to the branch point
+//! sim.restore(&snap)?;                 // bitwise back to the branch point
 //! # Ok::<(), ksim::KsError>(())
 //! ```
 
@@ -59,7 +59,7 @@ use thiserror::Error;
 /// Library errors. No panics in public API paths.
 #[derive(Debug, Error)]
 pub enum KsError {
-    #[error("N must be a power of two >= 8, got {0}")]
+    #[error("N must be a power of two from 8 to 2^20, got {0}")]
     BadResolution(usize),
     #[error("L must be positive, got {0}")]
     BadLength(f64),
@@ -67,6 +67,12 @@ pub enum KsError {
     BadStep(f64),
     #[error("spectrum length {0} does not match N = {1}")]
     BadSpectrum(usize, usize),
+    #[error("nu must be finite and not negative, got {0}")]
+    BadViscosity(f64),
+    #[error("spectrum values and time must be finite")]
+    NotFinite,
+    #[error("L, h and nu give integrator coefficients that do not fit in f64")]
+    Overflow,
 }
 
 const CONTOUR_M: usize = 16;
@@ -84,11 +90,11 @@ pub struct State {
 
 /// 1D Kuramoto–Sivashinsky simulator.
 pub struct KsSim {
-    pub l: f64,
-    pub n: usize,
-    pub h: f64,
-    pub nu: f64,
-    pub t: f64,
+    l: f64,
+    n: usize,
+    h: f64,
+    nu: f64,
+    t: f64,
     k: Vec<f64>,
     keep: Vec<bool>,
     lin: Vec<f64>,
@@ -131,54 +137,77 @@ impl KsSim {
     /// numpy PCG64 bitstream); use [`from_spectrum`](Self::from_spectrum)
     /// for reference-state injection.
     pub fn new(l: f64, n: usize, h: f64, nu: f64, seed: u64) -> Result<Self, KsError> {
-        Self::validate(l, n, h)?;
-        let mut sim = Self::allocate(l, n, h, nu);
+        Self::validate(l, n, h, nu)?;
+        let mut sim = Self::allocate(l, n, h, nu)?;
         let mut rng = RngState(seed ^ 0x9E37_79B9_7F4A_7C15, seed | 1);
         let mean: f64 = (0..n).map(|_| rng.normal()).sum::<f64>() / n as f64;
-        for i in 0..n {
-            let u0 = 1e-3 * (rng.normal() - mean);
-            sim.v[i] = Complex64::new(u0, 0.0);
+        for v in &mut sim.v {
+            *v = Complex64::new(1e-3 * (rng.normal() - mean), 0.0);
         }
         Self::fft(&mut sim.v, false);
+        sim.apply_keep();
+        sim.project_hermitian();
         Ok(sim)
     }
 
-    /// Inject a Fourier spectrum directly (reference-state mode). The
-    /// spectrum is used as given; dealias masking is applied once.
-    pub fn from_spectrum(l: f64, n: usize, h: f64, nu: f64, spectrum: &[Complex64]) -> Result<Self, KsError> {
-        Self::validate(l, n, h)?;
+    /// Inject a Fourier spectrum directly (reference-state mode). What the
+    /// simulation cannot hold is removed: the outer third, the mean, the
+    /// Nyquist mode and any non-Hermitian part.
+    pub fn from_spectrum(
+        l: f64,
+        n: usize,
+        h: f64,
+        nu: f64,
+        spectrum: &[Complex64],
+    ) -> Result<Self, KsError> {
+        Self::validate(l, n, h, nu)?;
         if spectrum.len() != n {
             return Err(KsError::BadSpectrum(spectrum.len(), n));
         }
-        let mut sim = Self::allocate(l, n, h, nu);
+        if !spectrum.iter().all(|c| c.is_finite()) {
+            return Err(KsError::NotFinite);
+        }
+        let mut sim = Self::allocate(l, n, h, nu)?;
         sim.v.copy_from_slice(spectrum);
         sim.apply_keep();
+        sim.project_hermitian();
         Ok(sim)
     }
 
-    fn validate(l: f64, n: usize, h: f64) -> Result<(), KsError> {
-        if !(l > 0.0) || !l.is_finite() {
+    fn validate(l: f64, n: usize, h: f64, nu: f64) -> Result<(), KsError> {
+        if !(nu >= 0.0 && nu.is_finite()) {
+            return Err(KsError::BadViscosity(nu));
+        }
+        if l.is_nan() || l <= 0.0 || l.is_infinite() {
             return Err(KsError::BadLength(l));
         }
-        if !(h > 0.0) || !h.is_finite() {
+        if h.is_nan() || h <= 0.0 || h.is_infinite() {
             return Err(KsError::BadStep(h));
         }
-        if n < 8 || !n.is_power_of_two() {
+        if !(8..=1 << 20).contains(&n) || !n.is_power_of_two() {
             return Err(KsError::BadResolution(n));
         }
         Ok(())
     }
 
-    fn allocate(l: f64, n: usize, h: f64, nu: f64) -> Self {
+    fn allocate(l: f64, n: usize, h: f64, nu: f64) -> Result<Self, KsError> {
         let mut k = vec![0.0f64; n];
         for (i, ki) in k.iter_mut().enumerate() {
             // numpy fftfreq: m / (N*d) cycles per unit; angular = 2π·that.
-            let m = if i <= n / 2 { i as f64 } else { i as f64 - n as f64 };
+            let m = if i <= n / 2 {
+                i as f64
+            } else {
+                i as f64 - n as f64
+            };
             *ki = 2.0 * std::f64::consts::PI * m / l;
         }
         let keep = (0..n)
             .map(|i| {
-                let m = if i <= n / 2 { i as f64 } else { n as f64 - i as f64 };
+                let m = if i <= n / 2 {
+                    i as f64
+                } else {
+                    n as f64 - i as f64
+                };
                 m <= n as f64 / 3.0
             })
             .collect::<Vec<_>>();
@@ -200,7 +229,16 @@ impl KsSim {
             v: vec![Complex64::new(0.0, 0.0); n],
         };
         sim.cache_coeffs();
-        sim
+        sim.check_coeffs()?;
+        Ok(sim)
+    }
+
+    fn check_coeffs(&self) -> Result<(), KsError> {
+        let all = [&self.e, &self.e2, &self.q, &self.f1, &self.f2, &self.f3];
+        if all.iter().any(|c| c.iter().any(|x| !x.is_finite())) {
+            return Err(KsError::Overflow);
+        }
+        Ok(())
     }
 
     fn cache_coeffs(&mut self) {
@@ -222,15 +260,15 @@ impl KsSim {
                 f1_acc += ((-Complex64::new(4.0, 0.0) - lr
                     + elr * (Complex64::new(4.0, 0.0) - Complex64::new(3.0, 0.0) * lr + lr2))
                     / (lr2 * lr))
-                .re;
-                f2_acc += ((Complex64::new(2.0, 0.0) + lr
-                    + elr * (-Complex64::new(2.0, 0.0) + lr))
-                    / (lr2 * lr))
-                .re;
+                    .re;
+                f2_acc +=
+                    ((Complex64::new(2.0, 0.0) + lr + elr * (-Complex64::new(2.0, 0.0) + lr))
+                        / (lr2 * lr))
+                        .re;
                 f3_acc += ((-Complex64::new(4.0, 0.0) - Complex64::new(3.0, 0.0) * lr - lr2
                     + elr * (Complex64::new(4.0, 0.0) - lr))
                     / (lr2 * lr))
-                .re;
+                    .re;
             }
             self.e[i] = hl.exp();
             self.e2[i] = (hl / 2.0).exp();
@@ -253,9 +291,34 @@ impl KsSim {
     /// Raises `nu` so that `nu*k^4 - k^2 > 0` for every active mode; the
     /// formerly-turbulent large scales become linearly stable and must
     /// drain nonlinearly.
-    pub fn set_nu(&mut self, nu: f64) {
+    pub fn set_nu(&mut self, nu: f64) -> Result<(), KsError> {
+        Self::validate(self.l, self.n, self.h, nu)?;
+        let old = self.nu;
         self.nu = nu;
         self.cache_coeffs();
+        if let Err(e) = self.check_coeffs() {
+            self.nu = old;
+            self.cache_coeffs();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn l(&self) -> f64 {
+        self.l
+    }
+    pub fn n(&self) -> usize {
+        self.n
+    }
+    pub fn h(&self) -> f64 {
+        self.h
+    }
+    pub fn nu(&self) -> f64 {
+        self.nu
+    }
+    /// Simulated time.
+    pub fn t(&self) -> f64 {
+        self.t
     }
 
     /// Nonlinearity: `-0.5i*k*fft(u^2)` with `u = ifft(v).real`.
@@ -274,17 +337,25 @@ impl KsSim {
         Self::fft(&mut u2, false);
         u2.iter()
             .enumerate()
-            .map(|(i, c)| Complex64::new(0.0, -0.5 * self.k[i]) * *c)
+            .map(|(i, c)| {
+                if self.keep[i] {
+                    Complex64::new(0.0, -0.5 * self.k[i]) * *c
+                } else {
+                    Complex64::new(0.0, 0.0)
+                }
+            })
             .collect()
     }
 
     /// Advance `steps` internal steps of size `h`.
     ///
-    /// Hermitian projection and mean/Nyquist pinning run EVERY internal
-    /// step; the 2/3 solution mask is applied ONCE at the end of this call
-    /// (matching the reference semantics exactly — with `steps = 1` it is
-    /// every step).
+    /// The 2/3 mask, the Hermitian projection and the mean/Nyquist pinning
+    /// hold at every step, so `advance(a)` then `advance(b)` equals
+    /// `advance(a + b)`. A run that blows up gives a non-finite
+    /// [`energy`](Self::energy).
     pub fn advance(&mut self, steps: usize) {
+        // `v_mut` can have written outside the retained band.
+        self.apply_keep();
         for _ in 0..steps {
             let nv = self.nonlin(&self.v);
             let a = self
@@ -319,18 +390,17 @@ impl KsSim {
             self.t += self.h;
             self.project_hermitian();
         }
-        self.apply_keep();
     }
 
     fn project_hermitian(&mut self) {
         let n = self.n;
         let mut out = vec![Complex64::new(0.0, 0.0); n];
-        for i in 0..n {
+        for (i, o) in out.iter_mut().enumerate() {
             // numpy: conj(roll(v[::-1], 1))[i] = conj(v[(n - i) % n])
-            out[i] = 0.5 * (self.v[i] + self.v[(n - i) % n].conj());
+            *o = 0.5 * (self.v[i] + self.v[(n - i) % n].conj());
         }
         out[0] = Complex64::new(0.0, 0.0); // pinned mean
-        if n % 2 == 0 {
+        if n.is_multiple_of(2) {
             out[n / 2] = Complex64::new(0.0, 0.0); // Nyquist zeroed (numpy parity)
         }
         self.v = out;
@@ -346,11 +416,19 @@ impl KsSim {
     }
 
     /// Restore a snapshot; reproduces the trajectory exactly (state is
-    /// carried verbatim, coefficients recached for the snapshot's `nu`).
-    pub fn restore(&mut self, state: &State) {
+    /// carried verbatim, coefficients recached for the snapshot's `nu`). On
+    /// an error nothing changes.
+    pub fn restore(&mut self, state: &State) -> Result<(), KsError> {
+        if state.v.len() != self.n {
+            return Err(KsError::BadSpectrum(state.v.len(), self.n));
+        }
+        if !state.t.is_finite() || !state.v.iter().all(|c| c.is_finite()) {
+            return Err(KsError::NotFinite);
+        }
+        self.set_nu(state.nu)?;
         self.v = state.v.clone();
         self.t = state.t;
-        self.set_nu(state.nu);
+        Ok(())
     }
 
     /// Real field `u(x)` on the collocation grid.
@@ -367,7 +445,8 @@ impl KsSim {
     }
 
     /// Shell energy distribution over |k| bins: `Σ|v_k|²/N²` per shell, so
-    /// shells sum to `2E` (Parseval with the `mean(u²)` convention).
+    /// shells sum to `2E` (Parseval with the `mean(u²)` convention) when the
+    /// ascending `edges` start at or below the smallest `|k|`.
     pub fn shell_energies(&self, edges: &[f64]) -> Vec<(f64, f64)> {
         let n2 = (self.n * self.n) as f64;
         let mut out = vec![0.0f64; edges.len()];
@@ -378,16 +457,18 @@ impl KsSim {
                 out[s] += e;
             }
         }
-        edges.iter().copied().zip(out.into_iter()).collect()
+        edges.iter().copied().zip(out).collect()
     }
 
     /// Iterative radix-2 FFT. `inverse = false`: forward
     /// `X[j] = Σ_k x[k]·e^{-2πi·jk/N}` (numpy convention);
     /// `inverse = true`: unnormalized inverse (scale by 1/N at call site,
     /// as numpy does).
-    pub fn fft(buf: &mut [Complex64], inverse: bool) {
+    pub fn fft(buf: &mut [Complex64], inverse: bool) -> bool {
         let n = buf.len();
-        debug_assert!(n.is_power_of_two());
+        if !n.is_power_of_two() {
+            return false;
+        }
         // bit-reversal permutation
         let mut j = 0usize;
         for i in 0..n {
@@ -422,6 +503,7 @@ impl KsSim {
             }
             len <<= 1;
         }
+        true
     }
 }
 
@@ -471,13 +553,13 @@ mod tests {
             .collect();
         let mut buf = x.clone();
         KsSim::fft(&mut buf, false);
-        for j in 0..n {
+        for (j, got) in buf.iter().enumerate() {
             let mut want = Complex64::new(0.0, 0.0);
             for (k, xk) in x.iter().enumerate() {
                 let ang = -2.0 * std::f64::consts::PI * (j * k) as f64 / n as f64;
                 want += *xk * Complex64::from_polar(1.0, ang);
             }
-            assert!((buf[j] - want).norm() < 1e-10, "bin {j}");
+            assert!((got - want).norm() < 1e-10, "bin {j}");
         }
     }
 
@@ -502,7 +584,10 @@ mod tests {
         sim.advance(1000); // t = 100
         let ratio = sim.energy() / e0;
         let theory = (growth * 100.0).exp();
-        assert!((ratio - theory).abs() / theory < 1e-9, "{ratio} vs {theory}");
+        assert!(
+            (ratio - theory).abs() / theory < 1e-9,
+            "{ratio} vs {theory}"
+        );
     }
 
     #[test]
@@ -512,9 +597,9 @@ mod tests {
         let snap = sim.snapshot();
         let e_before = sim.energy();
         sim.advance(300);
-        sim.restore(&snap);
-        assert_eq!(sim.t, snap.t);
-        assert_eq!(sim.nu, snap.nu);
+        sim.restore(&snap).unwrap();
+        assert_eq!(sim.t(), snap.t);
+        assert_eq!(sim.nu(), snap.nu);
         assert_eq!(sim.energy(), e_before);
 
         // branch-restore contract: a branch is reproducible.
@@ -522,9 +607,13 @@ mod tests {
         let snap2 = sim.snapshot();
         sim.advance(200);
         let e_branch = sim.energy();
-        sim.restore(&snap2);
+        sim.restore(&snap2).unwrap();
         sim.advance(200);
-        assert_eq!(sim.energy(), e_branch, "branch not reproducible after restore");
+        assert_eq!(
+            sim.energy(),
+            e_branch,
+            "branch not reproducible after restore"
+        );
     }
 
     #[test]
@@ -536,7 +625,7 @@ mod tests {
         // to it — but the residual measures exactly what the projection pins.
         let mut sim = KsSim::new(16.0 * std::f64::consts::PI, 256, 0.1, 1.0, 5).unwrap();
         sim.advance(3000); // t = 300 > the ~400t ghost-accumulation scale
-        let n = sim.n;
+        let n = sim.n();
         let residual: f64 = (0..n)
             .map(|i| (sim.v_ref()[i] - sim.v_ref()[(n - i) % n].conj()).norm_sqr())
             .sum();
